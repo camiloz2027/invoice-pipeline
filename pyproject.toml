@@ -1,0 +1,32 @@
+[project]
+name = "invoice-pipeline"
+version = "0.1.0"
+description = "Pipeline that extracts, cleans, loads, models and analyzes invoice data"
+readme = "README.md"
+authors = [
+    { name = "Camilo Zambrano", email = "325422802+camiloz2027@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+invoice-pipeline = "invoice_pipeline:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
