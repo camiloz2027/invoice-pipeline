@@ -91,3 +91,13 @@ class Invoice(BaseModel):
     subtotal: Amount
     charges: list[Charge]
     total: Amount
+
+
+class ExtractionResult(BaseModel):
+    """Everything extracted from one file."""
+
+    invoices: list[Invoice] = Field(
+        description=(
+            "Every invoice found in the file, in page order; empty list if none."
+        ),
+    )
