@@ -5,6 +5,7 @@ from pathlib import Path
 from dotenv import find_dotenv, load_dotenv
 
 LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+DEFAULT_EXTRACTION_MODEL = "claude-haiku-5-5"
 
 
 class ConfigError(Exception):
@@ -18,10 +19,15 @@ class Settings:
     anthropic_api_key: str = field(repr=False)
     data_dir: Path
     log_level: str
+    extraction_model: str
 
     @property
     def raw_dir(self) -> Path:
         return self.data_dir / "raw"
+
+    @property
+    def output_dir(self) -> Path:
+        return self.data_dir / "output"
 
 
 def load_settings() -> Settings:
@@ -41,4 +47,13 @@ def load_settings() -> Settings:
             f"allowed values: {', '.join(sorted(LOG_LEVELS))}"
         )
 
-    return Settings(anthropic_api_key=api_key, data_dir=data_dir, log_level=log_level)
+    extraction_model = (
+        os.getenv("EXTRACTION_MODEL") or ""
+    ).strip() or DEFAULT_EXTRACTION_MODEL
+
+    return Settings(
+        anthropic_api_key=api_key,
+        data_dir=data_dir,
+        log_level=log_level,
+        extraction_model=extraction_model,
+    )

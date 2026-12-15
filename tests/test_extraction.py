@@ -89,6 +89,36 @@ def test_success_returns_result_and_sends_expected_request(pdf, empty_result):
     assert base64.b64decode(document["source"]["data"]) == PDF_BYTES
 
 
+@pytest.mark.parametrize(
+    ("name", "media_type"),
+    [
+        ("scan.png", "image/png"),
+        ("scan.jpg", "image/jpeg"),
+        ("SCAN.JPEG", "image/jpeg"),
+    ],
+)
+def test_image_is_sent_as_image_block(tmp_path, empty_result, name, media_type):
+    path = tmp_path / name
+    path.write_bytes(b"fake image")
+    client = StubClient(make_message(empty_result))
+    extract_file(path, client, "m")
+    blocks = client.kwargs["messages"][0]["content"]
+    assert not any(b["type"] == "document" for b in blocks)
+    image = next(b for b in blocks if b["type"] == "image")
+    assert image["source"]["type"] == "base64"
+    assert image["source"]["media_type"] == media_type
+    assert base64.b64decode(image["source"]["data"]) == b"fake image"
+
+
+def test_unsupported_extension_raises_without_calling_api(tmp_path, empty_result):
+    path = tmp_path / "notes.txt"
+    path.write_text("hello")
+    client = StubClient(make_message(empty_result))
+    with pytest.raises(ExtractionError, match="unsupported file type"):
+        extract_file(path, client, "m")
+    assert client.kwargs is None
+
+
 def test_truncated_json_raises_truncated_error(pdf):
     error = validation_error('{"invoices": [{"vendor_name": "' + SECRET)
     with pytest.raises(ExtractionError, match="truncated") as info:

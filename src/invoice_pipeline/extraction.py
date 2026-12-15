@@ -22,12 +22,31 @@ they first appear in the file.
 """
 
 
+SUPPORTED_TYPES = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+
+
 class ExtractionError(Exception):
     """Raised when the model does not return a complete extraction."""
 
 
+def _file_block(media_type: str, data: str) -> dict:
+    kind = "document" if media_type == "application/pdf" else "image"
+    return {
+        "type": kind,
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    }
+
+
 def extract_file(path: Path, client: Anthropic, model: str) -> ExtractionResult:
-    """Extract all invoices from a PDF file using Claude."""
+    """Extract all invoices from a PDF or image file using Claude."""
+    media_type = SUPPORTED_TYPES.get(path.suffix.lower())
+    if media_type is None:
+        raise ExtractionError(f"{path.name}: unsupported file type")
     data = base64.standard_b64encode(path.read_bytes()).decode()
     try:
         with client.messages.stream(
@@ -38,14 +57,7 @@ def extract_file(path: Path, client: Anthropic, model: str) -> ExtractionResult:
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "document",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "application/pdf",
-                                "data": data,
-                            },
-                        },
+                        _file_block(media_type, data),
                         {"type": "text", "text": "Extract every invoice in this file."},
                     ],
                 }
