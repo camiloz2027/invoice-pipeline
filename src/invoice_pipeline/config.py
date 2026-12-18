@@ -57,3 +57,26 @@ def load_settings() -> Settings:
         log_level=log_level,
         extraction_model=extraction_model,
     )
+
+
+_URL_SCHEMES = ("postgresql://", "postgres://")
+
+
+def load_database_url() -> str:
+    """Load and validate DATABASE_URL (plain libpq form)."""
+    load_dotenv(find_dotenv(usecwd=True))
+
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if not url:
+        raise ConfigError("DATABASE_URL is missing or empty")
+    if not url.startswith(_URL_SCHEMES):
+        raise ConfigError("DATABASE_URL must start with postgresql:// or postgres://")
+    return url
+
+
+def sqlalchemy_url(url: str) -> str:
+    """Swap the URL scheme for the SQLAlchemy psycopg 3 driver scheme."""
+    for scheme in _URL_SCHEMES:
+        if url.startswith(scheme):
+            return "postgresql+psycopg://" + url[len(scheme) :]
+    raise ConfigError("Database URL has an unexpected scheme")
