@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Docker Compose file (`compose.yaml`) to run a local PostgreSQL 18 database; credentials are read from `.env` (see `.env.example`).
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
