@@ -22,4 +22,10 @@ docker compose down -v
 
 The database listens on `127.0.0.1:5434` (only reachable from this machine).
 
+Once the container is `healthy`, apply the database migrations:
+
+```bash
+uv run alembic upgrade head
+```
+
 `POSTGRES_*` values are only applied the first time the volume is created; changing them later has no effect unless the volume is recreated.
