@@ -38,7 +38,7 @@ def run(settings: Settings, client: Anthropic) -> RunSummary:
             summary.skipped += 1
             continue
         try:
-            result = extract_file(path, client, settings.extraction_model)
+            extraction = extract_file(path, client, settings.extraction_model)
         except ExtractionError as e:
             logger.error("Extraction failed: %s", e)
             summary.failed += 1
@@ -54,7 +54,7 @@ def run(settings: Settings, client: Anthropic) -> RunSummary:
             summary.failed += 1
             continue
         tmp = output_path.with_name(output_path.name + ".tmp")
-        tmp.write_text(result.model_dump_json(indent=2))
+        tmp.write_text(extraction.result.model_dump_json(indent=2))
         os.replace(tmp, output_path)
         summary.extracted += 1
 

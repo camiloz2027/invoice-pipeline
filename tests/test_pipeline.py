@@ -42,6 +42,7 @@ class StubClient:
         error = self.errors.get(base64.b64decode(data))
         message = SimpleNamespace(
             stop_reason="end_turn",
+            model="test-model",
             usage=SimpleNamespace(input_tokens=1, output_tokens=1),
             parsed_output=ExtractionResult(invoices=[]),
         )
@@ -105,7 +106,7 @@ def test_ignores_hidden_and_directories_warns_on_unsupported(settings, raw, capl
 @pytest.mark.parametrize(
     "error",
     [
-        ExtractionError("bad.pdf: extraction stopped (max_tokens)"),
+        ExtractionError("bad.pdf: extraction stopped (max_tokens)", "truncated"),
         APIConnectionError(request=None),
     ],
 )
@@ -152,7 +153,7 @@ def test_summary_counters_and_line(settings, raw, caplog):
     settings.output_dir.mkdir()
     (settings.output_dir / "done.pdf.json").write_text("{}")
     caplog.set_level(logging.INFO)
-    client = StubClient(errors={b"bad": ExtractionError("bad.pdf: boom")})
+    client = StubClient(errors={b"bad": ExtractionError("bad.pdf: boom", "stopped")})
     summary = run(settings, client)
     assert (summary.extracted, summary.skipped) == (1, 1)
     assert (summary.unsupported, summary.failed) == (1, 1)
