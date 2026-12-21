@@ -28,4 +28,12 @@ Once the container is `healthy`, apply the database migrations:
 uv run alembic upgrade head
 ```
 
+Tests that need a database use a separate one (`invoice_test`), never the dev database. Create it once and set `TEST_DATABASE_URL` in `.env` (same as `DATABASE_URL` but ending in `/invoice_test`):
+
+```bash
+docker compose exec db sh -c 'createdb -U "$POSTGRES_USER" invoice_test'
+```
+
+Database tests are skipped if `TEST_DATABASE_URL` is not set or the database is not reachable. The database name must end in `_test`.
+
 `POSTGRES_*` values are only applied the first time the volume is created; changing them later has no effect unless the volume is recreated.
