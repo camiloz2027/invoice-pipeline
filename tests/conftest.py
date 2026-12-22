@@ -32,10 +32,7 @@ def migrated_test_db_url() -> str:
     try:
         probe = psycopg.connect(url, connect_timeout=3)
     except psycopg.OperationalError:
-        pytest.skip(
-            "test database not reachable or not created "
-            "(is Docker running?)"
-        )
+        pytest.skip("test database not reachable or not created")
     try:
         db_name = probe.execute("SELECT current_database()").fetchone()[0]
     finally:
