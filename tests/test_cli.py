@@ -8,7 +8,13 @@ def isolated_env(monkeypatch, tmp_path):
     """Run in an empty temp dir with no config variables set."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")  # never load a real .env
-    for name in ("ANTHROPIC_API_KEY", "DATA_DIR", "LOG_LEVEL", "EXTRACTION_MODEL"):
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "DATA_DIR",
+        "LOG_LEVEL",
+        "EXTRACTION_MODEL",
+        "DATABASE_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -23,6 +29,7 @@ def log_levels(monkeypatch):
 @pytest.fixture
 def configured(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
 
 
