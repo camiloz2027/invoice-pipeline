@@ -2,12 +2,20 @@ import base64
 import logging
 from types import SimpleNamespace
 
+import httpx2
 import pytest
-from anthropic import APIConnectionError
+from anthropic import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    PermissionDeniedError,
+)
 
 from invoice_pipeline.config import Settings
 from invoice_pipeline.extraction import ExtractionError
-from invoice_pipeline.pipeline import run
+from invoice_pipeline.pipeline import PIPELINE_VERSION, run
 from invoice_pipeline.schema import ExtractionResult
 
 
@@ -42,16 +50,27 @@ class StubClient:
         error = self.errors.get(base64.b64decode(data))
         message = SimpleNamespace(
             stop_reason="end_turn",
+            model="test-model",
             usage=SimpleNamespace(input_tokens=1, output_tokens=1),
             parsed_output=ExtractionResult(invoices=[]),
         )
         return StubStream(message, error)
 
 
+REQUEST = httpx2.Request("POST", "https://example.invalid/v1/messages")
+
+
+def status_error(cls, status):
+    return cls(
+        "secret body", response=httpx2.Response(status, request=REQUEST), body=None
+    )
+
+
 @pytest.fixture
 def settings(tmp_path):
     return Settings(
         anthropic_api_key="test-key",
+        database_url="postgresql://u:p@localhost/db",
         data_dir=tmp_path,
         log_level="INFO",
         extraction_model="test-model",
@@ -64,96 +83,179 @@ def raw(settings):
     return settings.raw_dir
 
 
-def test_extracts_supported_files(settings, raw):
+def file_rows(conn):
+    return conn.execute(
+        "SELECT file_name, status, error_type, error_detail, attempts "
+        "FROM raw.files ORDER BY file_name"
+    ).fetchall()
+
+
+def test_extracts_supported_files_into_db(settings, raw, db_conn):
     (raw / "a.pdf").write_bytes(b"a")
     (raw / "b.PNG").write_bytes(b"b")
-    summary = run(settings, StubClient())
+    summary = run(settings, StubClient(), db_conn)
     assert summary.extracted == 2
-    for name in ("a.pdf.json", "b.PNG.json"):
-        text = (settings.output_dir / name).read_text()
-        assert ExtractionResult.model_validate_json(text).invoices == []
-    assert not list(settings.output_dir.glob("*.tmp"))
+    assert file_rows(db_conn) == [
+        ("a.pdf", "extracted", None, None, 1),
+        ("b.PNG", "extracted", None, None, 1),
+    ]
+    model, version, tokens_in, tokens_out, data = db_conn.execute(
+        "SELECT model, pipeline_version, input_tokens, output_tokens, data "
+        "FROM raw.extractions WHERE file_name = 'a.pdf'"
+    ).fetchone()
+    assert (model, version, tokens_in, tokens_out) == (
+        "test-model",
+        PIPELINE_VERSION,
+        1,
+        1,
+    )
+    assert data == {"invoices": []}
 
 
-def test_skips_already_extracted_without_calling_client(settings, raw):
+def test_skips_already_extracted_without_calling_client(settings, raw, db_conn):
     (raw / "a.pdf").write_bytes(b"a")
-    settings.output_dir.mkdir()
-    (settings.output_dir / "a.pdf.json").write_text("{}")
     client = StubClient()
-    summary = run(settings, client)
+    run(settings, client, db_conn)
+    summary = run(settings, client, db_conn)
+    assert client.calls == 1
+    assert (summary.skipped, summary.extracted) == (1, 0)
+
+
+def test_same_content_under_a_different_name_is_skipped(settings, raw, db_conn):
+    (raw / "a.pdf").write_bytes(b"same")
+    client = StubClient()
+    run(settings, client, db_conn)
+    (raw / "a.pdf").rename(raw / "renamed.pdf")
+    summary = run(settings, client, db_conn)
+    assert client.calls == 1
     assert summary.skipped == 1
-    assert summary.extracted == 0
-    assert client.calls == 0
-    assert (settings.output_dir / "a.pdf.json").read_text() == "{}"
 
 
-def test_ignores_hidden_and_directories_warns_on_unsupported(settings, raw, caplog):
+def test_ignores_hidden_and_directories_records_unsupported(
+    settings, raw, db_conn, caplog
+):
     (raw / ".DS_Store").write_bytes(b"x")
     (raw / "subfolder_xyz").mkdir()
-    (raw / "notes.txt").write_text("hi")
+    (raw / "notes.TXT").write_text("hi")
     caplog.set_level(logging.INFO)
-    summary = run(settings, StubClient())
+    summary = run(settings, StubClient(), db_conn)
     assert summary.unsupported == 1
     assert summary.extracted == 0
+    assert file_rows(db_conn) == [
+        ("notes.TXT", "unsupported", "unsupported", ".txt", 0)
+    ]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert "notes.txt" in warnings[0].getMessage()
+    assert "notes.TXT" in warnings[0].getMessage()
     assert ".DS_Store" not in caplog.text
     assert "subfolder_xyz" not in caplog.text
 
 
+def test_unsupported_file_is_skipped_without_touching_its_row(settings, raw, db_conn):
+    (raw / "notes.txt").write_text("hi")
+    run(settings, StubClient(), db_conn)
+    db_conn.execute("UPDATE raw.files SET last_attempt_at = '2000-01-01'")
+    summary = run(settings, StubClient(), db_conn)
+    assert (summary.skipped, summary.unsupported) == (1, 0)
+    attempts, last = db_conn.execute(
+        "SELECT attempts, last_attempt_at FROM raw.files"
+    ).fetchone()
+    assert (attempts, last.year) == (0, 2000)
+
+
+def test_extraction_error_is_recorded_retried_then_needs_manual_review(
+    settings, raw, db_conn, caplog
+):
+    (raw / "bad.pdf").write_bytes(b"bad")
+    error = ExtractionError("bad.pdf: cut", "truncated", "max_tokens")
+    client = StubClient(errors={b"bad": error})
+    first = run(settings, client, db_conn)
+    assert first.failed == 1
+    assert file_rows(db_conn) == [("bad.pdf", "failed", "truncated", "max_tokens", 1)]
+    run(settings, client, db_conn)
+    assert client.calls == 2
+    assert file_rows(db_conn)[0][4] == 2
+    caplog.set_level(logging.WARNING)
+    third = run(settings, client, db_conn)
+    assert client.calls == 2
+    assert third.skipped == 1
+    assert "manual review" in caplog.text
+
+
+def test_api_status_error_is_recorded_with_status_and_limit_is_three(
+    settings, raw, db_conn, caplog
+):
+    (raw / "bad.pdf").write_bytes(b"bad")
+    error = status_error(APIStatusError, 529)
+    client = StubClient(errors={b"bad": error})
+    for _ in range(3):
+        run(settings, client, db_conn)
+    assert file_rows(db_conn) == [("bad.pdf", "failed", "api_error", "529", 3)]
+    summary = run(settings, client, db_conn)
+    assert (client.calls, summary.skipped) == (3, 1)
+    assert "secret body" not in caplog.text
+    assert "APIStatusError" in caplog.text
+
+
 @pytest.mark.parametrize(
-    "error",
+    ("error", "detail"),
     [
-        ExtractionError("bad.pdf: extraction stopped (max_tokens)"),
-        APIConnectionError(request=None),
+        (APIConnectionError(request=REQUEST), "connection"),
+        (APITimeoutError(request=REQUEST), "timeout"),
+        (APIError("x", REQUEST, body=None), "unknown"),
     ],
 )
-def test_failing_file_is_counted_and_others_continue(settings, raw, caplog, error):
+def test_errors_without_status_code_are_recorded_with_detail(
+    settings, raw, db_conn, error, detail
+):
+    (raw / "bad.pdf").write_bytes(b"bad")
+    run(settings, StubClient(errors={b"bad": error}), db_conn)
+    assert file_rows(db_conn) == [("bad.pdf", "failed", "api_error", detail, 1)]
+
+
+@pytest.mark.parametrize(
+    ("cls", "status"), [(AuthenticationError, 401), (PermissionDeniedError, 403)]
+)
+def test_auth_errors_abort_run_and_records_nothing(settings, raw, db_conn, cls, status):
+    (raw / "bad.pdf").write_bytes(b"bad")
+    client = StubClient(errors={b"bad": status_error(cls, status)})
+    with pytest.raises(cls):
+        run(settings, client, db_conn)
+    assert file_rows(db_conn) == []
+
+
+def test_failing_file_does_not_stop_the_others(settings, raw, db_conn):
     (raw / "a.pdf").write_bytes(b"a")
     (raw / "bad.pdf").write_bytes(b"bad")
     (raw / "c.pdf").write_bytes(b"c")
-    client = StubClient(errors={b"bad": error})
-    summary = run(settings, client)
+    client = StubClient(errors={b"bad": ExtractionError("bad.pdf: x", "schema_error")})
+    summary = run(settings, client, db_conn)
     assert (summary.extracted, summary.failed) == (2, 1)
-    assert not (settings.output_dir / "bad.pdf.json").exists()
-    assert (settings.output_dir / "a.pdf.json").exists()
-    assert (settings.output_dir / "c.pdf.json").exists()
-    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert any("bad.pdf" in r.getMessage() for r in errors)
-    if isinstance(error, APIConnectionError):
-        assert str(error) not in caplog.text
-        assert "APIConnectionError" in caplog.text
+    assert [r[1] for r in file_rows(db_conn)] == ["extracted", "failed", "extracted"]
 
 
-def test_unexpected_exception_propagates(settings, raw):
+def test_unexpected_exception_propagates(settings, raw, db_conn):
     (raw / "bad.pdf").write_bytes(b"bad")
     client = StubClient(errors={b"bad": RuntimeError("boom")})
     with pytest.raises(RuntimeError, match="boom"):
-        run(settings, client)
+        run(settings, client, db_conn)
 
 
-def test_creates_output_dir_when_missing(settings, raw):
-    assert not settings.output_dir.exists()
-    run(settings, StubClient())
-    assert settings.output_dir.is_dir()
-
-
-def test_missing_raw_dir_raises(settings):
+def test_missing_raw_dir_raises(settings, db_conn):
     with pytest.raises(FileNotFoundError, match="raw"):
-        run(settings, StubClient())
+        run(settings, StubClient(), db_conn)
 
 
-def test_summary_counters_and_line(settings, raw, caplog):
-    (raw / "a.pdf").write_bytes(b"a")
+def test_summary_counters_and_line(settings, raw, db_conn, caplog):
     (raw / "done.pdf").write_bytes(b"d")
-    (raw / "bad.pdf").write_bytes(b"bad")
     (raw / "x.txt").write_text("x")
-    settings.output_dir.mkdir()
-    (settings.output_dir / "done.pdf.json").write_text("{}")
+    run(settings, StubClient(), db_conn)
+    (raw / "a.pdf").write_bytes(b"a")
+    (raw / "bad.pdf").write_bytes(b"bad")
+    (raw / "y.txt").write_text("y")
     caplog.set_level(logging.INFO)
-    client = StubClient(errors={b"bad": ExtractionError("bad.pdf: boom")})
-    summary = run(settings, client)
-    assert (summary.extracted, summary.skipped) == (1, 1)
+    client = StubClient(errors={b"bad": ExtractionError("bad.pdf: x", "stopped")})
+    summary = run(settings, client, db_conn)
+    assert (summary.extracted, summary.skipped) == (1, 2)
     assert (summary.unsupported, summary.failed) == (1, 1)
-    assert "Done: 1 extracted, 1 skipped, 1 unsupported, 1 failed" in caplog.text
+    assert "Done: 1 extracted, 2 skipped, 1 unsupported, 1 failed" in caplog.text

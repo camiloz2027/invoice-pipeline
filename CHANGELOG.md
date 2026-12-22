@@ -7,9 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 - Docker Compose file (`compose.yaml`) to run a local PostgreSQL 18 database; credentials are read from `.env` (see `.env.example`).
 - Alembic migrations with the `raw` schema (`raw.files`, `raw.extractions`).
+- Extraction results loaded into PostgreSQL: each file is tracked by SHA-256 content hash in `raw.files` (status, attempts, error type/detail) and each extraction is stored as jsonb in `raw.extractions` (model, pipeline version, token usage).
+- Failed files are retried on later runs up to a limit (3 for API errors, 2 for extraction errors), then left for manual review; unsupported files are recorded and skipped.
+- Clean CLI errors for database connection errors (10 s timeout), runtime errors and rejected Anthropic API keys (401/403), without exposing connection details.
+
+### Changed
+- `DATABASE_URL` is now required; files are skipped by content hash instead of by name.
+- Files extracted by 0.1.0 (JSON in `data/output/`) are extracted again on the first run; `data/output/` is no longer used and can be deleted.
+
+### Removed
+- JSON output in `data/output/` (and the related name-based skip).
 
 ## [0.1.0] - 2026-12-14
 
@@ -19,5 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AI extraction of invoice data from PDF and image files (JPEG, PNG) with the Claude API (structured outputs, streaming; supports files with several invoices).
 - Command-line entry point `invoice-pipeline`: extracts every new invoice in `data/raw/` to a JSON file in `data/output/`, skipping files already extracted.
 
-[Unreleased]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/camiloz2027/invoice-pipeline/releases/tag/v0.1.0

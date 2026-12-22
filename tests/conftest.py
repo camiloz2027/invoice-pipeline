@@ -32,10 +32,7 @@ def migrated_test_db_url() -> str:
     try:
         probe = psycopg.connect(url, connect_timeout=3)
     except psycopg.OperationalError:
-        pytest.skip(
-            "test database not reachable or not created "
-            "(is Docker running?)"
-        )
+        pytest.skip("test database not reachable or not created")
     try:
         db_name = probe.execute("SELECT current_database()").fetchone()[0]
     finally:
@@ -57,9 +54,6 @@ def migrated_test_db_url() -> str:
 @pytest.fixture
 def db_conn(migrated_test_db_url):
     """Connection to the test DB; everything is rolled back after the test."""
-    conn = psycopg.connect(migrated_test_db_url)
-    try:
-        yield conn
-    finally:
-        conn.rollback()
-        conn.close()
+    with psycopg.connect(migrated_test_db_url) as conn:
+        with conn.transaction(force_rollback=True):
+            yield conn
