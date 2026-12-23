@@ -1,6 +1,7 @@
 import hashlib
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
 from importlib.metadata import version
 from pathlib import Path
 
@@ -56,10 +57,46 @@ def _api_error_detail(e: APIError) -> str:
 
 def run(settings: Settings, client: Anthropic, conn: psycopg.Connection) -> RunSummary:
     """Extract every new invoice file in the raw folder into the raw schema."""
+    run_id = db.start_run(conn, PIPELINE_VERSION)
+    summary = RunSummary()
+    try:
+        _process_files(settings, client, conn, run_id, summary)
+    except BaseException as e:
+        _record_failed_run(conn, run_id, type(e).__name__, summary)
+        raise
+
+    logger.info(
+        "Done: %d extracted, %d skipped, %d unsupported, %d failed",
+        summary.extracted,
+        summary.skipped,
+        summary.unsupported,
+        summary.failed,
+    )
+    db.finish_run(conn, run_id, "success", None, **asdict(summary))
+    return summary
+
+
+def _record_failed_run(
+    conn: psycopg.Connection, run_id: int, error_type: str, summary: RunSummary
+) -> None:
+    """Mark the run as failed without hiding the exception that aborted it."""
+    try:
+        db.finish_run(conn, run_id, "failed", error_type, **asdict(summary))
+    except psycopg.Error as e:
+        logger.warning("Could not record the failed run (%s)", type(e).__name__)
+
+
+def _process_files(
+    settings: Settings,
+    client: Anthropic,
+    conn: psycopg.Connection,
+    run_id: int,
+    summary: RunSummary,
+) -> None:
+    """Process the raw folder, updating summary in place."""
     if not settings.raw_dir.is_dir():
         raise FileNotFoundError(f"Raw folder not found: {settings.raw_dir}")
 
-    summary = RunSummary()
     for path in sorted(settings.raw_dir.iterdir()):
         if path.is_dir() or path.name.startswith("."):
             continue
@@ -85,6 +122,7 @@ def run(settings: Settings, client: Anthropic, conn: psycopg.Connection) -> RunS
             summary.unsupported += 1
             continue
 
+        started = time.perf_counter()
         try:
             extraction = extract_file(path, client, settings.extraction_model)
         except ExtractionError as e:
@@ -107,14 +145,14 @@ def run(settings: Settings, client: Anthropic, conn: psycopg.Connection) -> RunS
             )
             summary.failed += 1
             continue
-        db.record_extracted(conn, file_hash, path.name, extraction, PIPELINE_VERSION)
+        duration = time.perf_counter() - started
+        db.record_extracted(
+            conn,
+            file_hash,
+            path.name,
+            extraction,
+            PIPELINE_VERSION,
+            run_id,
+            duration,
+        )
         summary.extracted += 1
-
-    logger.info(
-        "Done: %d extracted, %d skipped, %d unsupported, %d failed",
-        summary.extracted,
-        summary.skipped,
-        summary.unsupported,
-        summary.failed,
-    )
-    return summary
