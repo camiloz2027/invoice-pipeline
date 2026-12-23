@@ -31,9 +31,37 @@ _UPSERT_FILE = """
 _INSERT_EXTRACTION = """
     INSERT INTO raw.extractions (
         file_hash, file_name, model, pipeline_version,
-        input_tokens, output_tokens, extracted_at, data
-    ) VALUES (%s, %s, %s, %s, %s, %s, now(), %s)
+        input_tokens, output_tokens, extracted_at, data, run_id, duration_seconds
+    ) VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s, %s)
 """
+
+
+def start_run(conn: psycopg.Connection, pipeline_version: str) -> int:
+    row = conn.execute(
+        "INSERT INTO raw.pipeline_runs (started_at, status, pipeline_version) "
+        "VALUES (now(), 'running', %s) RETURNING run_id",
+        (pipeline_version,),
+    ).fetchone()
+    return row[0]
+
+
+def finish_run(
+    conn: psycopg.Connection,
+    run_id: int,
+    status: str,
+    error_type: str | None,
+    *,
+    extracted: int,
+    skipped: int,
+    unsupported: int,
+    failed: int,
+) -> None:
+    conn.execute(
+        "UPDATE raw.pipeline_runs SET finished_at = now(), status = %s, "
+        "error_type = %s, extracted = %s, skipped = %s, unsupported = %s, "
+        "failed = %s WHERE run_id = %s",
+        (status, error_type, extracted, skipped, unsupported, failed, run_id),
+    )
 
 
 def _upsert_file(
@@ -72,6 +100,8 @@ def record_extracted(
     file_name: str,
     extraction: Extraction,
     pipeline_version: str,
+    run_id: int,
+    duration_seconds: float,
 ) -> None:
     with conn.transaction():
         _upsert_file(conn, file_hash, file_name, "extracted", None, None, 1)
@@ -85,6 +115,8 @@ def record_extracted(
                 extraction.input_tokens,
                 extraction.output_tokens,
                 Jsonb(extraction.result.model_dump(mode="json")),
+                run_id,
+                duration_seconds,
             ),
         )
 

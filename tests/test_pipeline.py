@@ -3,6 +3,7 @@ import logging
 from types import SimpleNamespace
 
 import httpx2
+import psycopg
 import pytest
 from anthropic import (
     APIConnectionError,
@@ -13,6 +14,7 @@ from anthropic import (
     PermissionDeniedError,
 )
 
+from invoice_pipeline import db
 from invoice_pipeline.config import Settings
 from invoice_pipeline.extraction import ExtractionError
 from invoice_pipeline.pipeline import PIPELINE_VERSION, run
@@ -259,3 +261,85 @@ def test_summary_counters_and_line(settings, raw, db_conn, caplog):
     assert (summary.extracted, summary.skipped) == (1, 2)
     assert (summary.unsupported, summary.failed) == (1, 1)
     assert "Done: 1 extracted, 2 skipped, 1 unsupported, 1 failed" in caplog.text
+
+
+def run_rows(conn):
+    return conn.execute(
+        "SELECT status, error_type, extracted, skipped, unsupported, failed, "
+        "finished_at IS NOT NULL FROM raw.pipeline_runs ORDER BY run_id"
+    ).fetchall()
+
+
+def last_run_id(conn):
+    return conn.execute("SELECT max(run_id) FROM raw.pipeline_runs").fetchone()[0]
+
+
+def test_successful_run_is_recorded_even_with_failed_files(settings, raw, db_conn):
+    (raw / "a.pdf").write_bytes(b"a")
+    (raw / "bad.pdf").write_bytes(b"bad")
+    (raw / "x.txt").write_text("x")
+    client = StubClient(errors={b"bad": ExtractionError("bad.pdf: x", "stopped")})
+    run(settings, client, db_conn)
+    run(settings, StubClient(errors=client.errors), db_conn)
+    assert run_rows(db_conn) == [
+        ("success", None, 1, 0, 1, 1, True),
+        ("success", None, 0, 2, 0, 1, True),
+    ]
+
+
+def test_extraction_is_linked_to_its_run_with_duration(
+    settings, raw, db_conn, monkeypatch
+):
+    (raw / "a.pdf").write_bytes(b"a")
+    ticks = iter([10.0, 12.5])
+    monkeypatch.setattr(
+        "invoice_pipeline.pipeline.time",
+        SimpleNamespace(perf_counter=lambda: next(ticks)),
+    )
+    run(settings, StubClient(), db_conn)
+    row = db_conn.execute(
+        "SELECT run_id, duration_seconds FROM raw.extractions"
+    ).fetchone()
+    assert row == (last_run_id(db_conn), 2.5)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        status_error(AuthenticationError, 401),
+        RuntimeError("secret boom"),
+        KeyboardInterrupt(),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_aborted_run_is_recorded_as_failed_with_partial_counters(
+    settings, raw, db_conn, error
+):
+    (raw / "a.pdf").write_bytes(b"a")
+    (raw / "bad.pdf").write_bytes(b"bad")
+    with pytest.raises(type(error)) as caught:
+        run(settings, StubClient(errors={b"bad": error}), db_conn)
+    assert caught.value is error
+    assert run_rows(db_conn) == [("failed", type(error).__name__, 1, 0, 0, 0, True)]
+
+
+def test_missing_raw_dir_is_recorded_as_failed_run(settings, db_conn):
+    with pytest.raises(FileNotFoundError):
+        run(settings, StubClient(), db_conn)
+    assert run_rows(db_conn) == [("failed", "FileNotFoundError", 0, 0, 0, 0, True)]
+
+
+def test_db_failure_while_recording_does_not_hide_original_error(
+    settings, raw, db_conn, monkeypatch, caplog
+):
+    def broken_finish_run(*args, **kwargs):
+        raise psycopg.OperationalError("secret db detail")
+
+    monkeypatch.setattr(db, "finish_run", broken_finish_run)
+    (raw / "bad.pdf").write_bytes(b"bad")
+    client = StubClient(errors={b"bad": RuntimeError("boom")})
+    with pytest.raises(RuntimeError, match="boom"):
+        run(settings, client, db_conn)
+    assert "Could not record the failed run (OperationalError)" in caplog.text
+    assert "secret db detail" not in caplog.text
+    assert run_rows(db_conn)[0][0] == "running"
