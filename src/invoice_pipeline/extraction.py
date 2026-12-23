@@ -1,5 +1,4 @@
 import base64
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,8 +6,6 @@ from anthropic import Anthropic
 from pydantic import ValidationError
 
 from invoice_pipeline.schema import ExtractionResult
-
-logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 64_000
 
@@ -103,18 +100,8 @@ def extract_file(path: Path, client: Anthropic, model: str) -> Extraction:
             raise ExtractionError(message, "stopped", response.stop_reason)
         raise ExtractionError(message, "schema_error")
 
-    result = response.parsed_output
-    logger.info(
-        "Extracted %d invoice(s) from %r (pages: %s; model=%s; tokens in=%d out=%d)",
-        len(result.invoices),
-        path.name,
-        [invoice.page_numbers for invoice in result.invoices],
-        model,
-        response.usage.input_tokens,
-        response.usage.output_tokens,
-    )
     return Extraction(
-        result=result,
+        result=response.parsed_output,
         model=response.model,
         input_tokens=response.usage.input_tokens,
         output_tokens=response.usage.output_tokens,

@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Each pipeline run is recorded in `raw.pipeline_runs` (status, error type, pipeline version, file counters), and each extraction stores its run and duration. Requires `uv run alembic upgrade head`.
 
+### Changed
+- Logs show how long each file and the whole run took.
+- The per-file "Extracted" line is logged only after the extraction is saved to the database.
+- "Already processed" skip messages moved from `INFO` to `DEBUG`.
+
 ### Fixed
 - `LOG_LEVEL=DEBUG` no longer logs invoice content: third-party HTTP and Anthropic SDK loggers stay at `INFO` or above.
 

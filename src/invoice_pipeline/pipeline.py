@@ -18,7 +18,12 @@ from anthropic import (
 
 from invoice_pipeline import db
 from invoice_pipeline.config import Settings
-from invoice_pipeline.extraction import SUPPORTED_TYPES, ExtractionError, extract_file
+from invoice_pipeline.extraction import (
+    SUPPORTED_TYPES,
+    Extraction,
+    ExtractionError,
+    extract_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +60,24 @@ def _api_error_detail(e: APIError) -> str:
     return "unknown"
 
 
+def _log_extracted(name: str, extraction: Extraction, duration: float) -> None:
+    invoices = extraction.result.invoices
+    logger.info(
+        "Extracted %d invoice(s) from %r in %.1fs "
+        "(pages: %s; model=%s; tokens in=%d out=%d)",
+        len(invoices),
+        name,
+        duration,
+        [invoice.page_numbers for invoice in invoices],
+        extraction.model,
+        extraction.input_tokens,
+        extraction.output_tokens,
+    )
+
+
 def run(settings: Settings, client: Anthropic, conn: psycopg.Connection) -> RunSummary:
     """Extract every new invoice file in the raw folder into the raw schema."""
+    run_started = time.perf_counter()
     run_id = db.start_run(conn, PIPELINE_VERSION)
     summary = RunSummary()
     try:
@@ -66,7 +87,8 @@ def run(settings: Settings, client: Anthropic, conn: psycopg.Connection) -> RunS
         raise
 
     logger.info(
-        "Done: %d extracted, %d skipped, %d unsupported, %d failed",
+        "Done in %.1fs: %d extracted, %d skipped, %d unsupported, %d failed",
+        time.perf_counter() - run_started,
         summary.extracted,
         summary.skipped,
         summary.unsupported,
@@ -103,7 +125,7 @@ def _process_files(
         file_hash = _file_hash(path)
         record = db.get_file(conn, file_hash)
         if record and record.status in ("extracted", "unsupported"):
-            logger.info("Skipping %r: already processed", path.name)
+            logger.debug("Skipping %r: already processed", path.name)
             summary.skipped += 1
             continue
         if record and _attempts_exhausted(record):
@@ -126,16 +148,19 @@ def _process_files(
         try:
             extraction = extract_file(path, client, settings.extraction_model)
         except ExtractionError as e:
-            logger.error("Extraction failed: %s", e)
+            duration = time.perf_counter() - started
+            logger.error("Extraction failed after %.1fs: %s", duration, e)
             db.record_failed(conn, file_hash, path.name, e.error_type, e.error_detail)
             summary.failed += 1
             continue
         except (AuthenticationError, PermissionDeniedError):
             raise
         except APIError as e:
+            duration = time.perf_counter() - started
             logger.error(
-                "API error on %r: %s (status %s, request_id %s)",
+                "API error on %r after %.1fs: %s (status %s, request_id %s)",
                 path.name,
+                duration,
                 type(e).__name__,
                 getattr(e, "status_code", None),
                 getattr(e, "request_id", None),
@@ -155,4 +180,5 @@ def _process_files(
             run_id,
             duration,
         )
+        _log_extracted(path.name, extraction, duration)
         summary.extracted += 1
