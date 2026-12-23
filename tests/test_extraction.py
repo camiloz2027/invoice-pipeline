@@ -1,5 +1,4 @@
 import base64
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +10,7 @@ from invoice_pipeline.extraction import (
     ExtractionError,
     extract_file,
 )
-from invoice_pipeline.schema import ExtractionResult, Invoice
+from invoice_pipeline.schema import ExtractionResult
 
 SECRET = "SECRET VENDOR"
 PDF_BYTES = b"%PDF-1.4 fake"
@@ -186,30 +185,3 @@ def test_missing_parsed_output_raises(pdf):
         extract_file(pdf, StubClient(make_message(None)), "m")
     assert info.value.error_type == "schema_error"
     assert info.value.error_detail is None
-
-
-def make_secret_result():
-    invoice = Invoice(
-        currency="CAD",
-        vendor_name=SECRET,
-        ship_to_address=None,
-        invoice_number=None,
-        invoice_date=None,
-        order_date=None,
-        page_numbers=[1, 2],
-        page_count=None,
-        line_items=[],
-        subtotal=None,
-        charges=[],
-        total=None,
-    )
-    return ExtractionResult(invoices=[invoice])
-
-
-def test_info_log_has_file_name_and_tokens(pdf, caplog):
-    caplog.set_level(logging.INFO)
-    client = StubClient(make_message(make_secret_result()))
-    extract_file(pdf, client, "test-model")
-    assert "invoice.pdf" in caplog.text
-    assert "in=10 out=20" in caplog.text
-    assert "SECRET" not in caplog.text

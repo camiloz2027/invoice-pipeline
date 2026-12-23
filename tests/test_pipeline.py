@@ -1,5 +1,7 @@
 import base64
 import logging
+import re
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx2
@@ -18,7 +20,7 @@ from invoice_pipeline import db
 from invoice_pipeline.config import Settings
 from invoice_pipeline.extraction import ExtractionError
 from invoice_pipeline.pipeline import PIPELINE_VERSION, run
-from invoice_pipeline.schema import ExtractionResult
+from invoice_pipeline.schema import ExtractionResult, Invoice
 
 
 class StubStream:
@@ -41,8 +43,9 @@ class StubStream:
 class StubClient:
     """Fails for files whose content is a key in `errors`; counts calls."""
 
-    def __init__(self, errors=None):
+    def __init__(self, errors=None, result=None):
         self.errors = errors or {}
+        self.result = result or ExtractionResult(invoices=[])
         self.calls = 0
         self.messages = SimpleNamespace(stream=self._stream)
 
@@ -53,8 +56,8 @@ class StubClient:
         message = SimpleNamespace(
             stop_reason="end_turn",
             model="test-model",
-            usage=SimpleNamespace(input_tokens=1, output_tokens=1),
-            parsed_output=ExtractionResult(invoices=[]),
+            usage=SimpleNamespace(input_tokens=10, output_tokens=20),
+            parsed_output=self.result,
         )
         return StubStream(message, error)
 
@@ -92,6 +95,32 @@ def file_rows(conn):
     ).fetchall()
 
 
+def fake_clock(monkeypatch, *ticks):
+    values = iter(ticks)
+    monkeypatch.setattr(
+        "invoice_pipeline.pipeline.time",
+        SimpleNamespace(perf_counter=lambda: next(values)),
+    )
+
+
+def secret_result():
+    invoice = Invoice(
+        currency="CAD",
+        vendor_name="SECRET VENDOR",
+        ship_to_address=None,
+        invoice_number=None,
+        invoice_date=None,
+        order_date=None,
+        page_numbers=[1, 2],
+        page_count=None,
+        line_items=[],
+        subtotal=None,
+        charges=[],
+        total=None,
+    )
+    return ExtractionResult(invoices=[invoice])
+
+
 def test_extracts_supported_files_into_db(settings, raw, db_conn):
     (raw / "a.pdf").write_bytes(b"a")
     (raw / "b.PNG").write_bytes(b"b")
@@ -108,8 +137,8 @@ def test_extracts_supported_files_into_db(settings, raw, db_conn):
     assert (model, version, tokens_in, tokens_out) == (
         "test-model",
         PIPELINE_VERSION,
-        1,
-        1,
+        10,
+        20,
     )
     assert data == {"invoices": []}
 
@@ -260,7 +289,8 @@ def test_summary_counters_and_line(settings, raw, db_conn, caplog):
     summary = run(settings, client, db_conn)
     assert (summary.extracted, summary.skipped) == (1, 2)
     assert (summary.unsupported, summary.failed) == (1, 1)
-    assert "Done: 1 extracted, 2 skipped, 1 unsupported, 1 failed" in caplog.text
+    counters = "1 extracted, 2 skipped, 1 unsupported, 1 failed"
+    assert re.search(rf"Done in \d+\.\ds: {counters}", caplog.text)
 
 
 def run_rows(conn):
@@ -291,11 +321,7 @@ def test_extraction_is_linked_to_its_run_with_duration(
     settings, raw, db_conn, monkeypatch
 ):
     (raw / "a.pdf").write_bytes(b"a")
-    ticks = iter([10.0, 12.5])
-    monkeypatch.setattr(
-        "invoice_pipeline.pipeline.time",
-        SimpleNamespace(perf_counter=lambda: next(ticks)),
-    )
+    fake_clock(monkeypatch, 0.0, 10.0, 12.5, 20.0)
     run(settings, StubClient(), db_conn)
     row = db_conn.execute(
         "SELECT run_id, duration_seconds FROM raw.extractions"
@@ -343,3 +369,75 @@ def test_db_failure_while_recording_does_not_hide_original_error(
     assert "Could not record the failed run (OperationalError)" in caplog.text
     assert "secret db detail" not in caplog.text
     assert run_rows(db_conn)[0][0] == "running"
+
+
+def test_extracted_log_has_name_duration_and_tokens_without_content(
+    settings, raw, db_conn, monkeypatch, caplog
+):
+    (raw / "a.pdf").write_bytes(b"a")
+    fake_clock(monkeypatch, 0.0, 10.0, 51.8, 95.2)
+    caplog.set_level(logging.INFO)
+    requested = replace(settings, extraction_model="requested-model")
+    run(requested, StubClient(result=secret_result()), db_conn)
+    assert (
+        "Extracted 1 invoice(s) from 'a.pdf' in 41.8s "
+        "(pages: [[1, 2]]; model=test-model; tokens in=10 out=20)"
+    ) in caplog.messages
+    assert "Done in 95.2s: 1 extracted" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_no_extracted_log_if_recording_fails(
+    settings, raw, db_conn, monkeypatch, caplog
+):
+    def broken_record_extracted(*args, **kwargs):
+        raise psycopg.OperationalError("db down")
+
+    monkeypatch.setattr(db, "record_extracted", broken_record_extracted)
+    (raw / "a.pdf").write_bytes(b"a")
+    caplog.set_level(logging.INFO)
+    with pytest.raises(psycopg.OperationalError):
+        run(settings, StubClient(), db_conn)
+    assert "Extracted" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            ExtractionError("bad.pdf: cut", "truncated"),
+            "Extraction failed after 12.3s: bad.pdf: cut",
+        ),
+        (
+            status_error(APIStatusError, 529),
+            "API error on 'bad.pdf' after 12.3s: APIStatusError "
+            "(status 529, request_id None)",
+        ),
+    ],
+    ids=["extraction", "api"],
+)
+def test_failure_log_has_duration_of_extraction_only(
+    settings, raw, db_conn, monkeypatch, caplog, error, expected
+):
+    (raw / "bad.pdf").write_bytes(b"bad")
+    fake_clock(monkeypatch, 0.0, 10.0, 22.3, 30.0)
+    record_failed = db.record_failed
+
+    def record_after_clock_read(*args):
+        assert expected in caplog.messages
+        record_failed(*args)
+
+    monkeypatch.setattr(db, "record_failed", record_after_clock_read)
+    run(settings, StubClient(errors={b"bad": error}), db_conn)
+    assert expected in caplog.messages
+
+
+@pytest.mark.parametrize(("level", "shown"), [("INFO", False), ("DEBUG", True)])
+def test_already_processed_is_logged_only_at_debug(
+    settings, raw, db_conn, caplog, level, shown
+):
+    (raw / "a.pdf").write_bytes(b"a")
+    run(settings, StubClient(), db_conn)
+    caplog.set_level(level)
+    run(settings, StubClient(), db_conn)
+    assert ("already processed" in caplog.text) is shown
