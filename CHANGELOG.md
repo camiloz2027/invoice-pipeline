@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 - Each pipeline run is recorded in `raw.pipeline_runs` (status, error type, pipeline version, file counters), and each extraction stores its run and duration. Requires `uv run alembic upgrade head`.
 
@@ -42,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AI extraction of invoice data from PDF and image files (JPEG, PNG) with the Claude API (structured outputs, streaming; supports files with several invoices).
 - Command-line entry point `invoice-pipeline`: extracts every new invoice in `data/raw/` to a JSON file in `data/output/`, skipping files already extracted.
 
-[Unreleased]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/camiloz2027/invoice-pipeline/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/camiloz2027/invoice-pipeline/releases/tag/v0.1.0
